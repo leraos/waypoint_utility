@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="en-US">
+<head>
+    <!-- metadata defines the encoding, mobile viewport and browser tab title. -->
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Waypoint planner</title>
+    <!-- css controls appearance only; the javascript below controls the behavior. -->
+    <style>
+        /* base layout: border-box includes padding and borders in an element width. */
+        * { box-sizing:border-box; }
+        body { max-width:980px; margin:24px auto; padding:0 14px 30px; background:#fff; color:#000; font:14px/1.4 Arial,Helvetica,sans-serif; }
+        h1 { font-size:20px; margin:0 0 12px; }
+        h2 { font-size:15px; margin:16px 0 8px; }
+        p { margin:7px 0; }
+
+        /* form controls inherit the page font; focus outlines identify keyboard selection. */
+        button,input,select,textarea { font:inherit; color:#000; }
+        button,select,input[type=search] { background:#fff; border:1px solid #000; border-radius:0; padding:5px 8px; }
+        button { cursor:pointer; }
+        button:disabled { color:#777; border-color:#aaa; cursor:default; }
+        button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible { outline:2px solid #000; outline-offset:2px; }
+        input[type=checkbox] { accent-color:#000; }
+        a { color:#000; text-decoration:underline; }
+
+        /* file drop area: the over class is applied during drag events. */
+        #drop { border:1px dashed #000; padding:12px; }
+        #drop.over { outline:2px solid #000; outline-offset:2px; }
+
+        /* flexbox keeps related controls on one line when space permits. */
+        .bar { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
+
+        /* the table scrolls independently; sticky headers remain visible while scrolling. */
+        .table-wrap { overflow:auto; max-height:55vh; border:1px solid #000; }
+        table { border-collapse:collapse; width:100%; text-align:left; }
+        th,td { padding:5px 7px; border-bottom:1px solid #bbb; vertical-align:middle; }
+        th { background:#fff; position:sticky; top:0; border-bottom:1px solid #000; white-space:nowrap; }
+        td:nth-child(1),td:nth-child(2) { text-align:center; }
+        td:last-child { white-space:nowrap; }
+        td button { padding:3px 6px; margin-right:3px; }
+        td.coords { font:12px/1.4 monospace; white-space:nowrap; }
+
+        /* excluded points remain in the table but are drawn in gray. */
+        tr.excluded { color:#777; }
+        tr:last-child td { border-bottom:0; }
+        .name { min-width:130px; overflow-wrap:anywhere; }
+
+        /* route output: the anchor, encoded url and segment controls. */
+        #route { border-top:1px solid #000; margin-top:16px; padding-top:4px; }
+        #open { display:inline-block; background:#000; color:#fff; padding:6px 10px; text-decoration:none; }
+        #open[aria-disabled=true] { background:#fff; color:#777; border:1px solid #aaa; pointer-events:none; }
+        #url { width:100%; height:64px; border:1px solid #000; border-radius:0; background:#fff; padding:5px; font:12px/1.4 monospace; resize:vertical; }
+        #route-stops { overflow-wrap:anywhere; }
+        #file-status,#status { font-size:12px; overflow-wrap:anywhere; }
+        #search { max-width:100%; width:210px; }
+        label { white-space:normal; }
+        
+        /* compact layout for narrow screens; the table remains horizontally scrollable. */
+        @media(max-width:600px) {
+            body { margin:12px auto; }
+            th,td { padding:4px; }
+            .table-wrap { max-height:52vh; }
+            td.coords { font-size:11px; }
+            #search { width:100%; }
+        }
+    </style>
+</head>
+<body>
+    <h1>Waypoint planner</h1>
+
+    <!-- the hidden file input is opened by the choose file button. the surrounding div accepts dropped files. -->
+    <div id="drop"><button id="browse">Choose file</button> or drop KMZ, KML or GeoJSON here. <input id="file" type="file" accept=".kmz,.kml,.geojson,.json" hidden><p id="file-status" role="status">No file loaded. Point geometries only.</p></div>
+
+    <!-- ids let javascript find these controls; classes apply shared css rules. -->
+    <h2>Waypoints <span id="count"></span></h2>
+    <div class="bar">
+        <button id="all">Select all</button><button id="none">Deselect all</button><button id="reverse">Reverse journey</button>
+        <input type="search" id="search" placeholder="Filter names" aria-label="Filter waypoint names">
+    </div>
+    <!-- the table header is fixed markup; javascript inserts all waypoint rows into the empty tbody. -->
+    <div class="table-wrap">
+        <table>
+            <thead><tr><th>Use</th><th>No.</th><th>Locality</th><th>Latitude, longitude</th><th>Move</th><th>Route</th></tr></thead>
+            <tbody id="rows"></tbody>
+        </table>
+    </div>
+    <!-- these settings determine how the selected points are divided into navigation links. -->
+    <div class="bar">
+        <label><input type="checkbox" id="current" checked> Start from current location</label>
+        <label>Limit: <select id="limit"><option value="9">9 stops (app / desktop)</option><option value="4">4 stops (mobile browser)</option></select></label>
+    </div>
+
+    <!-- the active route, its link and the full itinerary export are updated by javascript. -->
+    <section id="route">
+        <h2>Google Maps <span id="segment-count"></span></h2>
+        <p id="route-stops">Import a waypoint file.</p>
+        <div class="bar">
+            <a id="open" target="_blank" rel="noopener" aria-disabled="true">Open in Google Maps</a>
+            <button id="copy">Copy URL</button><button id="prev">Previous</button><button id="next">Next</button><button id="export">Export itinerary (HTML)</button>
+        </div>
+        <textarea id="url" readonly aria-label="Google Maps route URL"></textarea>
+        <p id="status" role="status"></p>
+    </section>
+
+    <!-- javascript is placed after the interface so the controls exist before event handlers are attached. -->
+    <script>
+        // application state
+        // points holds the imported objects in visit order; each object later receives a selected flag.
+        // the source name supplies the exported file name; the load serial identifies the latest import request.
+        // active is the zero-based index of the route segment currently displayed.
+        let points = [], sourceName = '', loadSerial = 0, active = 0;
+        // the dollar sign is a short helper for retrieving an html element by id.
+        // coord retrieves the coordinate string stored in a waypoint object.
+        const $ = id => document.getElementById(id), coord = p => p.coord;
+        // the text decoder converts binary file bytes to utf-8 text.
+        // the file and decompression limit is 64 mib (64 times 1024 times 1024 bytes).
+        const decoder = new TextDecoder('utf-8'), maxSize = 64 * 1024 * 1024;
+
+        // 1. normalize and validate a waypoint
+        // both kml and geojson store longitude before latitude. google maps expects latitude first.
+        // this function converts both formats to the same object structure and discards altitude.
+        function point(name, xy, layer = '', description = '') {
+            // reject missing or empty coordinates, including booleans that number() might convert to 0 or 1.
+            if (!Array.isArray(xy) || xy.length < 2 || xy.slice(0, 2).some(v => v === null || v === undefined || typeof v === 'boolean' || String(v).trim() === ''))
+                throw Error('Invalid coordinates');
+            // array destructuring assigns the first two values after conversion to numbers.
+            const [lon, lat] = xy.map(Number);
+            // longitude must be within +/-180 degrees and latitude within +/-90 degrees.
+            if (!Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lon) > 180 || Math.abs(lat) > 90)
+                throw Error('Coordinates outside longitude/latitude bounds');
+            // return a plain object. template literals insert the numeric values into a comma-separated string.
+            return { name: String(name || 'Unnamed point'), coord: `${lat},${lon}`, layer: String(layer || ''), description: String(description || '') };
+        }
+
+        // 2. read kml (keyhole markup language)
+        // kml is xml, a tree of named elements. placemarks can contain points, paths or other geometry.
+        // only point elements are imported; other placemarks are counted and ignored.
+        function parseKml(text) {
+            // convert xml text to a document tree using the browser parser; no external library is needed.
+            const doc = new DOMParser().parseFromString(text, 'application/xml');
+            // check for parser errors and ensure the root element is kml.
+            if (doc.getElementsByTagNameNS('*', 'parsererror').length || doc.documentElement.localName !== 'kml')
+                throw Error('Invalid KML document');
+            // out accumulates valid objects; stats counts skipped entries.
+            // children selects immediate child elements by local name; val returns the first matching text.
+            // local names are used so xml namespace prefixes do not affect the lookup.
+            const out = [], stats = { ignored: 0, invalid: 0 },
+                children = (n, tag) => Array.from(n.children).filter(x => x.localName === tag),
+                val = (n, tag) => children(n, tag)[0]?.textContent.trim() || '';
+            // visit each placemark in document order, preserving the original order of the source file.
+            for (const pm of doc.getElementsByTagNameNS('*', 'Placemark')) {
+                // read metadata and walk up the tree to reconstruct the containing document and folder names.
+                const name = val(pm, 'name'), desc = val(pm, 'description'), layers = [];
+                // unshift inserts at the beginning so the folder path runs from outermost to innermost.
+                for (let a = pm.parentElement; a; a = a.parentElement)
+                    if (a.localName === 'Folder' || a.localName === 'Document') {
+                        const n = val(a, 'name');
+                        if (n)
+                            layers.unshift(n);
+                    }
+                // a placemark can contain several point elements, including points inside multigeometry.
+                const geometries = Array.from(pm.getElementsByTagNameNS('*', 'Point'));
+                // continue skips this placemark without terminating the loop.
+                if (!geometries.length) {
+                    stats.ignored++;
+                    continue;
+                }
+                for (let i = 0; i < geometries.length; i++) {
+                    // take the first whitespace-separated coordinate tuple and split longitude, latitude and altitude.
+                    const p = geometries[i], v = val(p, 'coordinates').split(/\s+/)[0].split(',');
+                    try {
+                        // append a normalized point; add a numbered suffix if the geometry contains multiple points.
+                        out.push(point((name || `Point ${out.length + 1}`) + (geometries.length > 1 ? ` (${i + 1})` : ''), v, layers.join(' / '), desc));
+                    } catch {
+                        stats.invalid++;
+                    }
+                }
+            }
+            // the spread operator copies ignored and invalid counts into the returned object.
+            return { points: out, ...stats };
+        }
+
+        // 3. read geojson
+        // geojson represents geometry as javascript object notation. a feature combines geometry and properties.
+        // a feature collection contains several features; a geometry collection can nest several geometries.
+        function parseJson(text) {
+            // parse text into javascript values. malformed json throws an error handled by the file loader.
+            const root = JSON.parse(text), out = [], stats = { ignored: 0, invalid: 0 };
+            // this nested function processes a geometry with its feature properties.
+            // recursion lets it handle geometry collections without a separate parser.
+            function geometry(g, p = {}) {
+                if (!g) {
+                    stats.ignored++;
+                    return;
+                }
+                // the nullish coalescing operator (??) tries alternate property names when a value is null or undefined.
+                const name = p.name ?? p.Name ?? p.title ?? '', desc = p.description ?? '', layer = p.layer ?? '';
+                // call the same function for each nested geometry, retaining the parent feature properties.
+                if (g.type === 'GeometryCollection') {
+                    for (const x of g.geometries || [])
+                        geometry(x, p);
+                    return;
+                }
+                // ignore lines, polygons and other non-point geometries.
+                if (g.type !== 'Point' && g.type !== 'MultiPoint') {
+                    stats.ignored++;
+                    return;
+                }
+                // wrap a single coordinate pair in an array so both point and multipoint use the same loop.
+                const arr = g.type === 'Point' ? [g.coordinates] : g.coordinates;
+                if (!Array.isArray(arr)) {
+                    stats.invalid++;
+                    return;
+                }
+                arr.forEach((xy, i) => {
+                    try {
+                        // append a normalized point; add a numbered suffix if the geometry contains multiple points.
+                        out.push(point((name || `Point ${out.length + 1}`) + (arr.length > 1 ? ` (${i + 1})` : ''), xy, layer, desc));
+                    } catch {
+                        stats.invalid++;
+                    }
+                });
+            }
+            // dispatch according to the top-level geojson type; bare geometries are also accepted.
+            if (root.type === 'FeatureCollection') {
+                if (!Array.isArray(root.features))
+                    throw Error('Invalid GeoJSON feature collection');
+                for (const f of root.features)
+                    geometry(f.geometry, f.properties || {});
+            } else if (root.type === 'Feature')
+                geometry(root.geometry, root.properties || {});
+            else if (['Point', 'MultiPoint', 'GeometryCollection', 'LineString', 'MultiLineString', 'Polygon', 'MultiPolygon'].includes(root.type))
+                geometry(root);
+            else
+                throw Error('JSON must contain GeoJSON geometry or features');
+            // the spread operator copies ignored and invalid counts into the returned object.
+            return { points: out, ...stats };
+        }
+
+        // 4. unpack kmz archives
+        // a kmz is a zip archive containing at least one kml document and sometimes images or other resources.
+        // this reader locates the embedded kml without extracting files to disk or using an external zip library.
+        // async and await allow the function to yield while waiting for decompressed chunks.
+        async function kmz(buffer) {
+            // uint8array views each byte; dataview reads multi-byte integers from the same buffer.
+            // the true argument specifies little-endian byte order, as required by the zip format.
+            // u16 reads 2 bytes; u32 reads 4 bytes. offsets are measured from the start of the archive.
+            const bytes = new Uint8Array(buffer),
+                v = new DataView(buffer),
+                u16 = o => v.getUint16(o, true),
+                u32 = o => v.getUint32(o, true);
+            // find the end-of-central-directory record (eocd). its signature is 0x06054b50.
+            // the minimum record length is 22 bytes and the optional comment can contain up to 65535 bytes.
+            // search backward and verify that the comment length matches the end of the archive.
+            let end = -1;
+            for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--)
+                if (u32(i) === 0x06054b50 && i + 22 + u16(i + 20) === bytes.length) {
+                    end = i;
+                    break;
+                }
+            if (end < 0)
+                throw Error('Invalid KMZ/ZIP archive');
+            // reject split archives and zip64 because this reader handles ordinary single-volume zip records only.
+            if (u16(end + 4) || u16(end + 6) || u16(end + 8) !== u16(end + 10) || u16(end + 10) === 65535)
+                throw Error('Multi-volume or ZIP64 archives are not supported');
+            // the eocd stores the central directory offset at byte 16 and the entry count at byte 10.
+            let offset = u32(end + 16), entries = [];
+            // read the central directory: each entry has a 46-byte fixed header followed by variable fields.
+            for (let i = 0; i < u16(end + 10); i++) {
+                if (offset + 46 > end || u32(offset) !== 0x02014b50)
+                    throw Error('Invalid ZIP directory');
+                // byte 28 holds the file name length; the name starts after the fixed header.
+                const length = u16(offset + 28), name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + length));
+                // record flags, compression method, compressed and uncompressed sizes, and local header offset.
+                entries.push({ name, flags: u16(offset + 8), method: u16(offset + 10), compressed: u32(offset + 20), size: u32(offset + 24), local: u32(offset + 42) });
+                // advance over the fixed header, file name, extra field and comment to the next directory entry.
+                offset += 46 + length + u16(offset + 30) + u16(offset + 32);
+            }
+            // prefer the conventional doc.kml at the archive root; otherwise process every embedded kml file.
+            // images and other non-kml resources are not needed for waypoint extraction.
+            const kml = entries.filter(x => /\.kml$/i.test(x.name)),
+                main = kml.find(x => x.name.toLowerCase() === 'doc.kml'),
+                selected = main ? [main] : kml;
+            if (!selected.length)
+                throw Error('No KML document found in the KMZ');
+            // track the total declared uncompressed size to limit memory use.
+            let total = 0;
+            const results = [];
+            for (const e of selected) {
+                total += e.size;
+                // bit 0 of the zip flags indicates encryption; encrypted entries are not supported.
+                if (total > maxSize || e.flags & 1)
+                    throw Error('Archive is too large or encrypted');
+                // locate the local file header (signature 0x04034b50) using the saved byte offset.
+                const o = e.local;
+                if (o + 30 > bytes.length || u32(o) !== 0x04034b50)
+                    throw Error('Invalid ZIP entry');
+                // skip the 30-byte local header, file name and extra field to find the compressed data.
+                const start = o + 30 + u16(o + 26) + u16(o + 28);
+                if (start + e.compressed > bytes.length)
+                    throw Error('Truncated ZIP entry');
+                // subarray creates a view of the compressed bytes without copying the entire archive.
+                let data = bytes.subarray(start, start + e.compressed);
+                // zip method 8 is deflate compression; method 0 stores bytes without compression.
+                if (e.method === 8) {
+                    if (typeof DecompressionStream === 'undefined')
+                        throw Error('This browser cannot decompress KMZ. Use current Chrome, Edge, Safari or Firefox, or extract the KML manually.');
+                    // pipe the compressed bytes through the browser decompression stream.
+                    // deflate-raw refers to the raw deflate format used inside zip entries, without a zlib wrapper.
+                    const reader = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader(), chunks = [];
+                    // n counts decompressed bytes; reject data that exceeds the declared size or memory limit.
+                    let n = 0;
+                    try {
+                        // an infinite loop reads until the stream signals done or a validation error occurs.
+                        for (;;) {
+                            const { value, done } = await reader.read();
+                            if (done)
+                                break;
+                            n += value.length;
+                            if (n > e.size || n > maxSize)
+                                throw Error('Invalid or oversized ZIP entry');
+                            chunks.push(value);
+                        }
+                    } finally {
+                        // cancel the stream after success or failure; ignore cancellation errors.
+                        await reader.cancel().catch(() => {});
+                    }
+                    // combine the decompressed chunks in a single byte array; j tracks the write offset.
+                    data = new Uint8Array(n);
+                    let j = 0;
+                    for (const c of chunks) {
+                        data.set(c, j);
+                        j += c.length;
+                    }
+                } else if (e.method !== 0)
+                    throw Error('Unsupported ZIP compression');
+                // verify the uncompressed size before decoding the text and passing it to the kml parser.
+                if (data.length !== e.size)
+                    throw Error('ZIP entry size mismatch');
+                results.push(parseKml(decoder.decode(data)));
+            }
+            // flatmap joins the point arrays from each document; reduce sums their ignored and invalid counts.
+            return { points: results.flatMap(r => r.points), ignored: results.reduce((n, r) => n + r.ignored, 0), invalid: results.reduce((n, r) => n + r.invalid, 0) };
+        }
+
+        // 5. import a selected or dropped file
+        // this is the entry point shared by the file picker and drag-and-drop events.
+        // all file reading takes place locally in the browser.
+        async function loadFile(file) {
+            if (!file)
+                return;
+            // increment a request counter so a slow earlier import cannot replace a newer one.
+            const serial = ++loadSerial;
+            $('file-status').textContent = `Reading ${file.name}...`;
+            try {
+                if (file.size > maxSize)
+                    throw Error('File exceeds 64 MB');
+                // choose a parser from the file extension. kmz needs binary data; kml and geojson need text.
+                const ext = file.name.split('.').pop().toLowerCase();
+                let data;
+                if (ext === 'kmz')
+                    data = await kmz(await file.arrayBuffer());
+                else if (ext === 'kml')
+                    data = parseKml(await file.text());
+                else if (ext === 'json' || ext === 'geojson')
+                    data = parseJson(await file.text());
+                else
+                    throw Error('Choose a KMZ, KML or GeoJSON file');
+                // discard a result if another import began while this one was being processed.
+                if (serial !== loadSerial)
+                    return;
+                if (!data.points.length)
+                    throw Error(`No valid points (${data.ignored} non-point items, ${data.invalid} invalid points).`);
+                // copy each object and select it by default. replace the old state only after a successful parse.
+                points = data.points.map(p => ({ ...p, selected: true }));
+                // remove the final extension to create a suitable name for the exported itinerary.
+                sourceName = file.name.replace(/\.[^.]+$/, '');
+                $('search').value = '';
+                $('file-status').textContent = `${file.name}: ${points.length} points; ${data.ignored} non-point items ignored; ${data.invalid} invalid points skipped.`;
+                reset();
+            } catch (e) {
+                // report the failure without replacing the previous waypoint collection.
+                if (serial === loadSerial)
+                    $('file-status').textContent = `Import failed: ${e.message} Previous waypoints retained.`;
+            }
+        }
+
+        // 6. build a google maps directions url
+        // no routing service is called here. the url only describes the origin, destination and ordered stops.
+        // the browser hands the url to google maps when the link is opened.
+        function gm(list, current) {
+            // urlsearchparams encodes special characters automatically. at(-1) selects the final array element.
+            // api=1 selects the directions url format; travelmode sets driving.
+            // hl and gl are language and region hints, not a guaranteed measurement-unit override.
+            const q = new URLSearchParams({ api: '1', destination: coord(list.at(-1)), travelmode: 'driving', hl: 'en-US', gl: 'US' });
+            // omit the origin when navigation should start at the current device location.
+            if (!current)
+                q.set('origin', coord(list[0]));
+            // slice excludes the last element (the destination) and, if present, the explicit origin.
+            // join separates intermediate coordinates with a pipe; urlsearchparams encodes it as %7c.
+            const via = list.slice(current ? 0 : 1, -1);
+            if (via.length)
+                q.set('waypoints', via.map(coord).join('|'));
+            return 'https://www.google.com/maps/dir/?' + q;
+        }
+
+        // 7. split the selected journey into consecutive route segments
+        // limit counts destinations after the origin (including the final destination).
+        // the existing choices are 9 stops for the app/desktop and 4 stops for a mobile browser.
+        function groups() {
+            // filter creates a new array containing only selected objects, in their current order.
+            const list = points.filter(p => p.selected), limit = Number($('limit').value), out = [];
+            if (!list.length)
+                return out;
+            let i = 0;
+            // when starting from the current location, the first segment contains up to limit selected points.
+            // a single selected point is also treated as a destination from the current location.
+            if ($('current').checked || list.length === 1) {
+                out.push({ list: list.slice(0, limit), current: true });
+                // reuse the final point as the explicit origin of the next segment.
+                i = out[0].list.length - 1;
+            }
+            // each subsequent segment contains one origin plus up to limit destinations.
+            // advancing by limit, rather than limit+1, preserves the shared boundary point.
+            // example: with 17 points and a limit of 9, the first segment uses points 1-9 and the second uses 9-17.
+            for (; i < list.length - 1; i += limit)
+                out.push({ list: list.slice(i, i + limit + 1), current: false });
+            return out;
+        }
+
+        // 8. small interface helpers
+        // create an html element and set its text safely. textcontent does not interpret imported names as html.
+        function el(tag, text) {
+            const e = document.createElement(tag);
+            if (text !== undefined)
+                e.textContent = text;
+            return e;
+        }
+
+        // create a button, attach its click handler, disable it if necessary and set its accessible label.
+        function button(label, fn, disabled, title) {
+            const b = el('button', label);
+            b.type = 'button';
+            b.onclick = fn;
+            b.disabled = disabled;
+            b.title = title;
+            b.setAttribute('aria-label', title);
+            return b;
+        }
+
+        // swap two array entries using destructuring. reset the display to the first route after a change.
+        function move(i, j) {
+            [points[i], points[j]] = [points[j], points[i]];
+            reset();
+        }
+
+        // construct a readable ordered list of the locations in a single segment.
+        function title(g) {
+            return (g.current ? 'Current location > ' : '') + g.list.map(p => p.name).join(' > ');
+        }
+
+        // return to the first segment and clear the old status message before rebuilding the interface.
+        function reset() {
+            active = 0;
+            $('status').textContent = '';
+            render();
+        }
+
+        // 9. rebuild the waypoint table and selected google maps link
+        // render is called after any change to the application state. the table is a view of the points array.
+        function render() {
+            // calculate all segments again and keep the active segment index within valid bounds.
+            const gs = groups();
+            active = Math.min(active, Math.max(0, gs.length - 1));
+            // read the active segment, search text and selected points. filtering the visible rows does not alter the route.
+            const g = gs[active], q = $('search').value.toLowerCase(), selected = points.filter(p => p.selected);
+            $('count').textContent = `(${selected.length}/${points.length})`;
+            // remove the old table rows so the current state can be rendered from scratch.
+            $('rows').replaceChildren();
+            // n numbers selected locations in visit order, including selected locations hidden by the search filter.
+            let n = 0;
+            points.forEach((p, i) => {
+                if (p.selected)
+                    n++;
+                if (!p.name.toLowerCase().includes(q))
+                    return;
+                const tr = el('tr');
+                if (!p.selected)
+                    tr.className = 'excluded';
+                // create a checkbox for this point. its change event updates the selected flag and regenerates the route.
+                const cb = el('input');
+                cb.type = 'checkbox';
+                cb.checked = p.selected;
+                cb.setAttribute('aria-label', `Use ${p.name}`);
+                cb.onchange = () => {
+                    p.selected = cb.checked;
+                    reset();
+                };
+                const use = el('td');
+                use.append(cb);
+                // display the location name and keep source layer and description in the hover text.
+                const name = el('td', p.name);
+                name.className = 'name';
+                name.title = [p.layer, p.description].filter(Boolean).join('\n');
+                const xy = el('td', p.coord);
+                xy.className = 'coords';
+                // the move buttons use the actual array index rather than the filtered table row number.
+                const controls = el('td');
+                controls.append(button('Up', () => move(i, i - 1), i === 0, `Move ${p.name} up`), button('Down', () => move(i, i + 1), i === points.length - 1, `Move ${p.name} down`));
+                // classify each point relative to the active segment. a selected point outside this segment has a blank role.
+                const index = g ? g.list.indexOf(p) : -1,
+                    role = !p.selected ? 'Excluded' : index < 0 ? '' : !g.current && index === 0 ? 'Origin' : index === g.list.length - 1 ? 'End' : 'Stop';
+                tr.append(use, el('td', p.selected ? n : ''), name, xy, controls, el('td', role));
+                $('rows').append(tr);
+            });
+            // show an empty-table message if no file is loaded or the search has no matches.
+            if (!$('rows').children.length) {
+                const tr = el('tr'), td = el('td', points.length ? 'No matching names.' : 'No waypoints loaded.');
+                td.colSpan = 6;
+                tr.append(td);
+                $('rows').append(tr);
+            }
+            // update the segment counter, readable itinerary and encoded url together.
+            $('segment-count').textContent = gs.length ? `(${active + 1}/${gs.length})` : '';
+            $('route-stops').textContent = g ? title(g) : 'Select waypoints to generate a route.';
+            const url = g ? gm(g.list, g.current) : '';
+            $('url').value = url;
+            // enable the external navigation link only when a valid segment exists.
+            const a = $('open');
+            if (url)
+                a.href = url;
+            else
+                a.removeAttribute('href');
+            a.setAttribute('aria-disabled', String(!url));
+            // synchronize control availability with the state and prevent moving beyond segment boundaries.
+            $('copy').disabled = $('export').disabled = !url;
+            $('prev').disabled = active === 0;
+            $('next').disabled = active >= gs.length - 1;
+            $('all').disabled = !points.length || selected.length === points.length;
+            $('none').disabled = !selected.length;
+            $('reverse').disabled = points.length < 2;
+        }
+
+        // 10. export a standalone phone itinerary
+        // escape html-sensitive characters before inserting imported names and urls into the generated html file.
+        // this prevents names containing markup from being interpreted as executable or structural html.
+        function esc(s) {
+            return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+        }
+
+        // generate one link for every route segment, not just the currently displayed segment.
+        // the export is ordinary html that can be opened independently of this planner.
+        function exportPhone() {
+            // create the exported html using a template literal and one escaped link per segment.
+            // the blob holds the document in memory; the object url makes it downloadable.
+            const gs = groups(), html = `<!doctype html><html lang="en-US"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(sourceName)} itinerary</title><style>body{font:16px/1.5 Arial,sans-serif;color:#000;background:#fff;max-width:800px;margin:20px auto;padding:0 12px}a{color:#000}li{margin:12px 0}</style></head><body><h1>${esc(sourceName)} itinerary</h1><ol>${gs.map(g => `<li><a href="${esc(gm(g.list, g.current))}">${esc(title(g))}</a></li>`).join('')}</ol></body></html>`,
+                url = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' })),
+                a = el('a');
+            a.href = url;
+            // assign a file name and simulate a link click to initiate the browser download.
+            a.download = (sourceName || 'waypoints') + '_itinerary.html';
+            a.click();
+            // release the temporary object url after the browser has had time to start the download.
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            $('status').textContent = 'Itinerary exported.';
+        }
+
+        // 11. connect interface events
+        // these handlers link the html controls to the functions above. they run only when the corresponding event occurs.
+        $('browse').onclick = () => $('file').click();
+        // read the first selected file and clear the input so the same file can be chosen again.
+        $('file').onchange = () => {
+            loadFile($('file').files[0]);
+            $('file').value = '';
+        };
+        // prevent the browser from opening the dropped file as a new document; highlight the drop area.
+        $('drop').ondragover = e => {
+            e.preventDefault();
+            $('drop').classList.add('over');
+        };
+        $('drop').ondragleave = () => $('drop').classList.remove('over');
+        // accept exactly one dropped file and send it to the same loader used by the file picker.
+        $('drop').ondrop = e => {
+            e.preventDefault();
+            $('drop').classList.remove('over');
+            if (e.dataTransfer.files.length !== 1) {
+                $('file-status').textContent = 'Drop one file at a time.';
+                return;
+            }
+            loadFile(e.dataTransfer.files[0]);
+        };
+        // redraw as the search text changes, without changing the selected points.
+        $('search').oninput = render;
+        // toggle every selected flag; deselected points remain available for future routes.
+        $('all').onclick = () => {
+            points.forEach(p => p.selected = true);
+            reset();
+        };
+        $('none').onclick = () => {
+            points.forEach(p => p.selected = false);
+            reset();
+        };
+        // reverse the whole ordered array in place, including excluded points, then rebuild the segments.
+        $('reverse').onclick = () => {
+            points.reverse();
+            reset();
+        };
+        // changing the origin mode or limit restarts at the first segment; previous and next only change the active index.
+        $('current').onchange = $('limit').onchange = reset;
+        $('prev').onclick = () => {
+            active--;
+            render();
+        };
+        $('next').onclick = () => {
+            active++;
+            render();
+        };
+        $('export').onclick = exportPhone;
+        // copy the active url through the browser clipboard api. if permission is denied, select the text for manual copying.
+        $('copy').onclick = async () => {
+            try {
+                await navigator.clipboard.writeText($('url').value);
+                $('status').textContent = 'URL copied.';
+            } catch {
+                $('url').select();
+                $('status').textContent = 'Copy the selected URL using the browser or keyboard.';
+            }
+        };
+
+        // initialize the empty interface when the document finishes loading.
+        render();
+    </script>
+</body>
+</html>
